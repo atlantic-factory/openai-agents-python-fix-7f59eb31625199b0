@@ -13,11 +13,22 @@ from __future__ import annotations
 from typing import Any, cast
 
 import httpx
+import litellm
+import pytest
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
-from litellm.types.utils import ModelResponse as LiteLLMModelResponse
+from litellm.types.utils import (
+    ChatCompletionMessageToolCall as LiteLLMToolCall,
+    Choices,
+    Function as LiteLLMFunction,
+    Message,
+    ModelResponse as LiteLLMModelResponse,
+    Usage,
+)
 from openai.types.chat import ChatCompletionMessageToolCall
 from openai.types.chat.chat_completion_message_tool_call import Function
+from openai.types.shared import Reasoning
 
+from agents import Agent, ModelSettings, RunConfig, Runner, function_tool
 from agents.extensions.models.litellm_model import (
     InternalChatCompletionMessage,
     LitellmConverter,
@@ -678,3 +689,75 @@ def test_thinking_blocks_do_not_leak_across_an_intervening_user_turn():
     assistant_messages = [msg for msg in messages if msg.get("role") == "assistant"]
     assert len(assistant_messages) == 1
     assert assistant_messages[0].get("content") == "an answer"
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "settings",
+    [
+        ModelSettings(),
+        ModelSettings(reasoning=Reasoning(summary="auto")),
+        ModelSettings(extra_args={"thinking": {"type": "adaptive"}}),
+        ModelSettings(reasoning=Reasoning(effort="medium")),
+    ],
+    ids=["default", "summary_only", "extra_args_thinking", "effort"],
+)
+async def test_litellm_tool_result_request_replays_thinking_blocks(
+    monkeypatch: pytest.MonkeyPatch, settings: ModelSettings
+) -> None:
+    """Claude thinking blocks returned with a tool call are sent back on the tool-result request,
+    whether or not `reasoning.effort` is set, since Claude 5 models think by default."""
+    thinking_blocks: list[dict[str, Any]] = [
+        {"type": "thinking", "thinking": "", "signature": "SignatureForWeather"},
+        {"type": "redacted_thinking", "data": "RedactedThinkingData"},
+    ]
+    requests: list[list[dict[str, Any]]] = []
+
+    async def fake_acompletion(model, messages=None, **kwargs):
+        requests.append(messages)
+        if len(requests) == 1:
+            message = Message(
+                role="assistant",
+                content=None,
+                tool_calls=[
+                    LiteLLMToolCall(
+                        id="toolu_1",
+                        type="function",
+                        function=LiteLLMFunction(name="get_weather", arguments='{"city": "Paris"}'),
+                    )
+                ],
+                thinking_blocks=cast(Any, thinking_blocks),
+            )
+            finish_reason = "tool_calls"
+        else:
+            message = Message(role="assistant", content="Sunny in Paris.")
+            finish_reason = "stop"
+        return LiteLLMModelResponse(
+            choices=[Choices(index=0, message=message, finish_reason=finish_reason)],
+            usage=Usage(1, 1, 2),
+        )
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+
+    @function_tool
+    def get_weather(city: str) -> str:
+        """Weather for a city."""
+        return "Sunny"
+
+    agent = Agent(
+        name="weather",
+        model="litellm/anthropic/claude-sonnet-5-6",
+        tools=[get_weather],
+        model_settings=settings,
+    )
+    result = await Runner.run(
+        agent, "Weather in Paris?", run_config=RunConfig(tracing_disabled=True)
+    )
+
+    assert result.final_output == "Sunny in Paris."
+    assert len(requests) == 2
+    assistant_messages = [msg for msg in requests[1] if msg.get("role") == "assistant"]
+    assert len(assistant_messages) == 1
+    assert assistant_messages[0]["tool_calls"][0]["id"] == "toolu_1"
+    assert _assistant_thinking_blocks(assistant_messages[0]) == thinking_blocks
