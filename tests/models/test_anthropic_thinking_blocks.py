@@ -10,7 +10,8 @@ This test validates the fix for issue #1704:
 
 from __future__ import annotations
 
-from typing import Any, cast
+from copy import deepcopy
+from typing import Any, Literal, cast
 
 import httpx
 import litellm
@@ -24,8 +25,15 @@ from litellm.types.utils import (
     ModelResponse as LiteLLMModelResponse,
     Usage,
 )
-from openai.types.chat import ChatCompletionMessageToolCall
+from openai.types.chat import ChatCompletionChunk, ChatCompletionMessageToolCall
+from openai.types.chat.chat_completion_chunk import (
+    Choice as ChunkChoice,
+    ChoiceDelta,
+    ChoiceDeltaToolCall,
+    ChoiceDeltaToolCallFunction,
+)
 from openai.types.chat.chat_completion_message_tool_call import Function
+from openai.types.completion_usage import CompletionUsage
 from openai.types.shared import Reasoning
 
 from agents import Agent, ModelSettings, RunConfig, Runner, function_tool
@@ -691,32 +699,71 @@ def test_thinking_blocks_do_not_leak_across_an_intervening_user_turn():
     assert assistant_messages[0].get("content") == "an answer"
 
 
-@pytest.mark.allow_call_model_methods
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "settings",
-    [
-        ModelSettings(),
-        ModelSettings(reasoning=Reasoning(summary="auto")),
-        ModelSettings(extra_args={"thinking": {"type": "adaptive"}}),
-        ModelSettings(reasoning=Reasoning(effort="medium")),
-    ],
-    ids=["default", "summary_only", "extra_args_thinking", "effort"],
-)
-async def test_litellm_tool_result_request_replays_thinking_blocks(
-    monkeypatch: pytest.MonkeyPatch, settings: ModelSettings
-) -> None:
-    """Claude thinking blocks returned with a tool call are sent back on the tool-result request,
-    whether or not `reasoning.effort` is set, since Claude 5 models think by default."""
-    thinking_blocks: list[dict[str, Any]] = [
-        {"type": "thinking", "thinking": "", "signature": "SignatureForWeather"},
-        {"type": "redacted_thinking", "data": "RedactedThinkingData"},
-    ]
+_TOOL_LOOP_THINKING_BLOCKS: list[dict[str, Any]] = [
+    {"type": "thinking", "thinking": "", "signature": "SignatureForWeather"},
+    {"type": "redacted_thinking", "data": "RedactedThinkingData"},
+]
+
+
+def _stub_litellm_tool_loop(monkeypatch: pytest.MonkeyPatch) -> list[list[dict[str, Any]]]:
+    """Stub `litellm.acompletion` to answer like Claude: thinking blocks with a tool call first,
+    then a final text answer. Returns the list that collects each request's messages."""
     requests: list[list[dict[str, Any]]] = []
 
-    async def fake_acompletion(model, messages=None, **kwargs):
+    async def fake_acompletion(model, messages=None, stream=False, **kwargs):
         requests.append(messages)
-        if len(requests) == 1:
+        is_tool_call_turn = len(requests) % 2 == 1
+        if stream:
+            stream_finish_reason: Literal["stop", "tool_calls"]
+            if is_tool_call_turn:
+                delta = ChoiceDelta(
+                    role="assistant",
+                    tool_calls=[
+                        ChoiceDeltaToolCall(
+                            index=0,
+                            id="toolu_1",
+                            type="function",
+                            function=ChoiceDeltaToolCallFunction(
+                                name="get_weather", arguments='{"city": "Paris"}'
+                            ),
+                        )
+                    ],
+                )
+                # thinking_blocks is a provider extra field the stream handler reads via hasattr.
+                delta.thinking_blocks = deepcopy(_TOOL_LOOP_THINKING_BLOCKS)  # type: ignore[attr-defined]
+                stream_finish_reason = "tool_calls"
+            else:
+                delta = ChoiceDelta(role="assistant", content="Sunny in Paris.")
+                stream_finish_reason = "stop"
+            chunks = [
+                ChatCompletionChunk(
+                    id="chunk-id",
+                    created=1,
+                    model=model,
+                    object="chat.completion.chunk",
+                    choices=[ChunkChoice(index=0, delta=delta)],
+                ),
+                ChatCompletionChunk(
+                    id="chunk-id",
+                    created=1,
+                    model=model,
+                    object="chat.completion.chunk",
+                    choices=[
+                        ChunkChoice(
+                            index=0, delta=ChoiceDelta(), finish_reason=stream_finish_reason
+                        )
+                    ],
+                    usage=CompletionUsage(completion_tokens=1, prompt_tokens=1, total_tokens=2),
+                ),
+            ]
+
+            async def stream_chunks():
+                for chunk in chunks:
+                    yield chunk
+
+            return stream_chunks()
+
+        if is_tool_call_turn:
             message = Message(
                 role="assistant",
                 content=None,
@@ -727,7 +774,7 @@ async def test_litellm_tool_result_request_replays_thinking_blocks(
                         function=LiteLLMFunction(name="get_weather", arguments='{"city": "Paris"}'),
                     )
                 ],
-                thinking_blocks=cast(Any, thinking_blocks),
+                thinking_blocks=cast(Any, deepcopy(_TOOL_LOOP_THINKING_BLOCKS)),
             )
             finish_reason = "tool_calls"
         else:
@@ -739,25 +786,102 @@ async def test_litellm_tool_result_request_replays_thinking_blocks(
         )
 
     monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+    return requests
 
-    @function_tool
-    def get_weather(city: str) -> str:
-        """Weather for a city."""
-        return "Sunny"
 
-    agent = Agent(
-        name="weather",
-        model="litellm/anthropic/claude-sonnet-5-6",
-        tools=[get_weather],
-        model_settings=settings,
-    )
-    result = await Runner.run(
-        agent, "Weather in Paris?", run_config=RunConfig(tracing_disabled=True)
+@function_tool
+def get_weather(city: str) -> str:
+    """Weather for a city."""
+    return "Sunny"
+
+
+async def _run_tool_loop(
+    model: str,
+    settings: ModelSettings,
+    *,
+    streamed: bool = False,
+    input: str | list[Any] = "Weather in Paris?",
+) -> Any:
+    agent = Agent(name="weather", model=model, tools=[get_weather], model_settings=settings)
+    run_config = RunConfig(tracing_disabled=True)
+    if not streamed:
+        return await Runner.run(agent, input, run_config=run_config)
+    result = Runner.run_streamed(agent, input, run_config=run_config)
+    async for _ in result.stream_events():
+        pass
+    return result
+
+
+def _tool_call_assistant_message(request: list[dict[str, Any]]) -> dict[str, Any]:
+    assistant_messages = [msg for msg in request if msg.get("role") == "assistant"]
+    assert len(assistant_messages) == 1
+    assert assistant_messages[0]["tool_calls"][0]["id"] == "toolu_1"
+    return assistant_messages[0]
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True], ids=["get_response", "stream_response"])
+@pytest.mark.parametrize(
+    "settings",
+    [
+        ModelSettings(),
+        ModelSettings(reasoning=Reasoning(summary="auto")),
+        ModelSettings(extra_args={"thinking": {"type": "adaptive"}}),
+        ModelSettings(reasoning=Reasoning(effort="medium")),
+    ],
+    ids=["default", "summary_only", "extra_args_thinking", "effort"],
+)
+async def test_litellm_tool_result_request_replays_thinking_blocks(
+    monkeypatch: pytest.MonkeyPatch, settings: ModelSettings, streamed: bool
+) -> None:
+    """Claude thinking blocks returned with a tool call are sent back on the tool-result request,
+    whether or not `reasoning.effort` is set, since Claude 5 models think by default."""
+    requests = _stub_litellm_tool_loop(monkeypatch)
+
+    result = await _run_tool_loop(
+        "litellm/anthropic/claude-sonnet-5-6", settings, streamed=streamed
     )
 
     assert result.final_output == "Sunny in Paris."
     assert len(requests) == 2
-    assistant_messages = [msg for msg in requests[1] if msg.get("role") == "assistant"]
-    assert len(assistant_messages) == 1
-    assert assistant_messages[0]["tool_calls"][0]["id"] == "toolu_1"
-    assert _assistant_thinking_blocks(assistant_messages[0]) == thinking_blocks
+    assistant_message = _tool_call_assistant_message(requests[1])
+    assert _assistant_thinking_blocks(assistant_message) == _TOOL_LOOP_THINKING_BLOCKS
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True], ids=["get_response", "stream_response"])
+@pytest.mark.parametrize("model", ["litellm/openai/gpt-4o", "litellm/deepseek/deepseek-chat"])
+async def test_litellm_tool_result_request_omits_thinking_blocks_for_non_claude_model(
+    monkeypatch: pytest.MonkeyPatch, model: str, streamed: bool
+) -> None:
+    """Thinking blocks are never sent to a non-Claude LiteLLM target, even with replay always on."""
+    requests = _stub_litellm_tool_loop(monkeypatch)
+
+    result = await _run_tool_loop(model, ModelSettings(), streamed=streamed)
+
+    assert result.final_output == "Sunny in Paris."
+    assert len(requests) == 2
+    assistant_message = _tool_call_assistant_message(requests[1])
+    assert "thinking_blocks" not in assistant_message
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+async def test_litellm_does_not_replay_thinking_blocks_to_a_different_claude_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Thinking blocks signed by one Claude model are not replayed to another Claude model."""
+    requests = _stub_litellm_tool_loop(monkeypatch)
+    first = await _run_tool_loop("litellm/anthropic/claude-sonnet-5-6", ModelSettings())
+    history = first.to_input_list() + [{"role": "user", "content": "And in Rome?"}]
+
+    await _run_tool_loop("litellm/anthropic/claude-opus-5-6", ModelSettings(), input=history)
+
+    assert len(requests) == 4
+    replayed_assistant_messages = [
+        msg for msg in requests[2] if msg.get("role") == "assistant" and msg.get("tool_calls")
+    ]
+    assert len(replayed_assistant_messages) == 1
+    assert "thinking_blocks" not in replayed_assistant_messages[0]
